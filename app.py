@@ -811,6 +811,10 @@ def align_with_benchmark(r_c, r_e, bench):
 DB_COLS = ["年度", "代碼", "公司", "構面", "分數", "說明", "佐證類型", "原文佐證", "最高相似度", "檢索模式", "模型"]
 _NAME2CODE = {v: k for k, v in COMPANIES.items()}
 
+def _norm_mode(m):
+    """把各種寫法統一成兩種：向量檢索 / TF-IDF（舊資料或匯入檔沒有明確標示者，視為 TF-IDF）。"""
+    return "向量檢索" if "向量" in str(m) else "TF-IDF"
+
 def _clean_db(df):
     """整理成資料庫格式；只保留構面正確、分數有效、而且不是『LLM 失敗(⚠️)』的列。"""
     df = df.copy()
@@ -825,7 +829,8 @@ def _clean_db(df):
           & ~df["說明"].astype(str).str.contains("⚠️"))
     df = df[ok].copy()
     df["公司"] = df["代碼"].map(COMPANIES)
-    return df[DB_COLS].drop_duplicates(["年度", "代碼", "構面"], keep="last").reset_index(drop=True)
+    df["檢索模式"] = df["檢索模式"].map(_norm_mode)
+    return df[DB_COLS].drop_duplicates(["年度", "代碼", "構面", "檢索模式"], keep="last").reset_index(drop=True)
 
 def load_scores_db():
     p = os.path.join(BASE_DIR, "scores_db.csv")
@@ -837,15 +842,15 @@ def load_scores_db():
         return pd.DataFrame(columns=DB_COLS)
 
 def db_complete(db):
-    """六個構面都齊全的 (年度, 代碼)。"""
+    """六個構面都齊全的 (年度, 代碼, 檢索模式)。"""
     if db.empty:
-        return pd.DataFrame(columns=["年度", "代碼"])
-    g = db.groupby(["年度", "代碼"])["構面"].nunique().reset_index()
-    return g[g["構面"] == len(RUBRIC)][["年度", "代碼"]]
+        return pd.DataFrame(columns=["年度", "代碼", "檢索模式"])
+    g = db.groupby(["年度", "代碼", "檢索模式"])["構面"].nunique().reset_index()
+    return g[g["構面"] == len(RUBRIC)][["年度", "代碼", "檢索模式"]]
 
-def scores_from_db(db, year, tickers):
+def scores_from_db(db, year, tickers, mode="TF-IDF"):
     """從資料庫還原成評分表與原文佐證表（格式和即時評分的結果相同）。"""
-    sub = db[(db["年度"] == str(year)) & db["代碼"].isin(tickers)]
+    sub = db[(db["年度"] == str(year)) & (db["檢索模式"] == mode) & db["代碼"].isin(tickers)]
     piv = sub.pivot(index="代碼", columns="構面", values="分數").reindex(columns=list(RUBRIC))
     piv = piv.reindex([t for t in tickers if t in piv.index])
     scores = pd.DataFrame({"代碼": list(piv.index), "公司": [COMPANIES[t] for t in piv.index], "年度": str(year)})
@@ -871,10 +876,10 @@ def scores_to_db_rows(evidence, year, mode):
 
 def merge_scores_db(new_rows):
     merged = pd.concat([load_scores_db(), new_rows], ignore_index=True)
-    return (merged.drop_duplicates(["年度", "代碼", "構面"], keep="last")
+    return (merged.drop_duplicates(["年度", "代碼", "構面", "檢索模式"], keep="last")
             .sort_values(["年度", "代碼"]).reset_index(drop=True))
 
-def import_evidence_csv(raw, year):
+def import_evidence_csv(raw, year, mode="TF-IDF"):
     """匯入先前下載的 CSV，支援兩種格式：
     1) 原文佐證表（有『構面』『分數』欄，每個構面一列）；
     2) 排名表／評分表（每家公司一列，六個構面各一欄；沒有原文佐證）。
@@ -885,7 +890,7 @@ def import_evidence_csv(raw, year):
     if "構面" in df.columns and "分數" in df.columns:
         n = len(df)
         df["年度"] = str(year)
-        df["檢索模式"] = "匯入"
+        df["檢索模式"] = mode
         df["模型"] = ""
     elif all(d in df.columns for d in RUBRIC) and ("代碼" in df.columns or "公司" in df.columns):
         n = len(df) * len(RUBRIC)  # 每家公司 × 六個構面
@@ -894,11 +899,28 @@ def import_evidence_csv(raw, year):
             for d in RUBRIC:
                 recs.append({"年度": str(year), "代碼": r.get("代碼", ""), "公司": r.get("公司", ""), "構面": d,
                              "分數": r[d], "說明": "匯入自排名表（沒有 LLM 理由與原文佐證）", "佐證類型": "無",
-                             "原文佐證": "", "最高相似度": "", "檢索模式": "匯入(排名表)", "模型": ""})
+                             "原文佐證": "", "最高相似度": "", "檢索模式": mode, "模型": ""})
         df = pd.DataFrame(recs)
     else:
         raise ValueError("欄位不符：需要『構面、分數』欄（原文佐證表），或六個構面欄（排名表）")
     return _clean_db(df), n
+
+def compare_modes(db, year, tickers):
+    """同一年度、同一批公司：TF-IDF 與向量檢索的結果對比。回傳 (公司對照表, 構面對照表, Spearman 相關係數)。"""
+    sa, _ = scores_from_db(db, year, tickers, "TF-IDF")
+    sb, _ = scores_from_db(db, year, tickers, "向量檢索")
+    cmp = pd.DataFrame({"公司": sa["公司"].values, "TF-IDF 總分": sa["總分(平均)"].values,
+                        "向量檢索 總分": sb["總分(平均)"].values})
+    cmp["分數差(向量−TF-IDF)"] = (cmp["向量檢索 總分"] - cmp["TF-IDF 總分"]).round(2)
+    cmp["TF-IDF 排名"] = cmp["TF-IDF 總分"].rank(ascending=False, method="min").astype(int)
+    cmp["向量檢索 排名"] = cmp["向量檢索 總分"].rank(ascending=False, method="min").astype(int)
+    cmp["排名差(向量−TF-IDF)"] = cmp["向量檢索 排名"] - cmp["TF-IDF 排名"]
+    rho = cmp["TF-IDF 總分"].rank().corr(cmp["向量檢索 總分"].rank())
+    dims = list(RUBRIC)
+    diff = (sb[dims].reset_index(drop=True) - sa[dims].reset_index(drop=True)).abs().mean()
+    dim_tbl = pd.DataFrame({"TF-IDF 平均分": sa[dims].mean(), "向量檢索 平均分": sb[dims].mean(),
+                            "平均絕對差": diff}).round(2).reset_index().rename(columns={"index": "構面"})
+    return cmp, dim_tbl, rho
 
 def ranked(df):
     """依總分由高到低排序，加上『排名』欄（從 1 開始，同分並列同名次）。"""
@@ -972,19 +994,23 @@ with t1:
         st.info("目前還沒有可用的已評分資料庫（scores_db.csv）。評分完成後，到「步驟 2」下載 scores_db.csv 並上傳到 GitHub；"
                 "或用下方「匯入」把先前下載的原文佐證 CSV 轉成資料庫。")
     else:
-        dy = st.selectbox("年度（已評分）", sorted(done["年度"].unique(), reverse=True), key="db_year")
-        cands = done[done["年度"] == dy]["代碼"].tolist()
+        dm = st.selectbox("檢索模式（要載入哪一種結果）", sorted(done["檢索模式"].unique()), key="db_mode_sel")
+        dd = done[done["檢索模式"] == dm]
+        dy = st.selectbox("年度（已評分）", sorted(dd["年度"].unique(), reverse=True), key=f"db_year_{dm}")
+        cands = dd[dd["年度"] == dy]["代碼"].tolist()
         dpicks = st.multiselect("選擇公司", cands, default=cands, format_func=lambda x: f"{x} {COMPANIES[x]}",
-                                key=f"db_picks_{dy}")
+                                key=f"db_picks_{dm}_{dy}")
         if st.button("📦 載入已評分結果（不呼叫 LLM）", type="primary") and dpicks:
-            sc_db, ev_db = scores_from_db(db, dy, dpicks)
-            st.session_state.update({"scores": sc_db, "evidence": ev_db, "scored_mode": "db",
+            sc_db, ev_db = scores_from_db(db, dy, dpicks, dm)
+            st.session_state.update({"scores": sc_db, "evidence": ev_db, "scored_mode": "db", "db_mode": dm,
                                      "scored_tickers": dpicks, "lib_year": dy})
-            st.success(f"已載入 {len(dpicks)} 家 {dy} 年的評分結果（未呼叫 LLM）。請到「步驟 2」「步驟 3」「步驟 4」查看。")
+            st.success(f"已載入 {len(dpicks)} 家 {dy} 年「{dm}」的評分結果（未呼叫 LLM）。請到「步驟 2」「步驟 3」「步驟 4」查看。")
     with st.expander("📥 匯入先前下載的原文佐證 CSV（建立或更新資料庫）"):
         st.caption("檔名需包含年度，例如「2022報告書原文佐證.csv」或「2022排名.csv」。支援兩種檔案：原文佐證表（含說明與佐證），"
                    "或排名表（只有分數，匯入後沒有原文佐證）。含 ⚠️（LLM 未成功）的列不會收錄；"
                    "某家公司六個構面不齊全時，該家不會出現在上面的載入選單。")
+        imp_mode = st.selectbox("這批檔案是用哪一種檢索方式評分的？", ["TF-IDF", "向量檢索"], key="imp_mode",
+                                help="資料庫會把兩種方式的結果分開存放，同一年度、公司、構面可以同時有兩筆。")
         ups_db = st.file_uploader("上傳 CSV（可一次選多個年度）", type="csv", accept_multiple_files=True, key="db_import")
         if ups_db:
             parts, report = [], []
@@ -994,7 +1020,7 @@ with t1:
                     report.append({"檔案": f.name, "年度": "?", "原始筆數": "", "可收錄": 0, "備註": "檔名找不到年度，已略過"})
                     continue
                 try:
-                    rows_, n_ = import_evidence_csv(f.getvalue(), m.group(1))
+                    rows_, n_ = import_evidence_csv(f.getvalue(), m.group(1), imp_mode)
                     parts.append(rows_)
                     report.append({"檔案": f.name, "年度": m.group(1), "原始筆數": n_, "可收錄": len(rows_),
                                    "備註": "" if len(rows_) == n_ else f"排除 {n_ - len(rows_)} 筆（⚠️ 或格式不符）"})
@@ -1004,7 +1030,7 @@ with t1:
             st.dataframe(pd.DataFrame(report), use_container_width=True, hide_index=True)
             if parts:
                 merged_imp = (pd.concat([load_scores_db()] + parts, ignore_index=True)
-                              .drop_duplicates(["年度", "代碼", "構面"], keep="last")
+                              .drop_duplicates(["年度", "代碼", "構面", "檢索模式"], keep="last")
                               .sort_values(["年度", "代碼"]).reset_index(drop=True))
                 comp = db_complete(merged_imp)
                 st.caption(f"合併後：共 {len(merged_imp)} 筆；六構面齊全的公司年度有 {len(comp)} 組。")
@@ -1159,7 +1185,7 @@ with t2:
     else:
         _mode = st.session_state.get("scored_mode", "basic")
         st.caption("目前評分使用的檢索模式：" + {"vector": "向量檢索（Qdrant）",
-                                                  "db": "已評分結果資料庫（未呼叫 LLM、不消耗額度）"}.get(_mode, "基礎（TF-IDF）"))
+                                                  "db": f"已評分結果資料庫・{st.session_state.get('db_mode', '')}（未呼叫 LLM、不消耗額度）"}.get(_mode, "基礎（TF-IDF）"))
         if _mode == "db":
             st.info("目前顯示的是已評分資料庫的結果，不需要、也不會重新評分。若要重新評分，請到步驟 1 從「報告書資料庫」載入。")
         elif st.button("🔄 重新評分（調整參數後使用）"):
@@ -1209,6 +1235,35 @@ with t3:
                          title="各構面分數熱力圖（滿分 5 分）")
         st.plotly_chart(hfig, use_container_width=True)
         st.download_button("下載評分 CSV", sc.to_csv(index=False).encode("utf-8-sig"), "esg_scores.csv")
+
+    st.divider()
+    st.subheader("🔀 檢索方式對比：TF-IDF vs 向量檢索（來自已評分資料庫）")
+    _db = load_scores_db()
+    _done = db_complete(_db)
+    _years = [y for y in sorted(_done["年度"].unique(), reverse=True)
+              if {"TF-IDF", "向量檢索"} <= set(_done[_done["年度"] == y]["檢索模式"])]
+    if not _years:
+        st.info("資料庫中還沒有「同一年度、TF-IDF 與向量檢索兩種結果都齊全」的資料。"
+                "兩種方式各評分並存進 scores_db.csv 後，這裡就會出現對比。")
+    else:
+        cy = st.selectbox("年度", _years, key="cmp_year")
+        _codes = lambda m: set(_done[(_done["年度"] == cy) & (_done["檢索模式"] == m)]["代碼"])
+        common = [t for t in COMPANIES if t in (_codes("TF-IDF") & _codes("向量檢索"))]
+        if len(common) < 2:
+            st.info("兩種方式都齊全的公司少於 2 家，無法對比。")
+        else:
+            cmp_df, dim_df, rho = compare_modes(_db, cy, common)
+            k1, k2, k3 = st.columns(3)
+            k1.metric("比較的公司數", len(common))
+            k2.metric("排名相關係數（Spearman）", "—" if pd.isna(rho) else f"{rho:.2f}")
+            k3.metric("平均分數差（向量−TF-IDF）", f"{cmp_df['分數差(向量−TF-IDF)'].mean():.2f}")
+            st.caption("相關係數越接近 1，代表兩種方式排出的公司順序越一致；公司數少時，數值很不穩定，請謹慎解讀。")
+            st.dataframe(cmp_df.sort_values("TF-IDF 排名"), use_container_width=True, hide_index=True)
+            long_df = cmp_df.melt(id_vars="公司", value_vars=["TF-IDF 總分", "向量檢索 總分"], var_name="檢索方式", value_name="總分")
+            st.plotly_chart(px.bar(long_df, x="公司", y="總分", color="檢索方式", barmode="group", range_y=[0, 5],
+                                   title=f"{cy} 年：兩種檢索方式的總分比較（滿分 5 分）"), use_container_width=True)
+            st.markdown("**各構面：平均分數與兩種方式的平均絕對差**")
+            st.dataframe(dim_df, use_container_width=True, hide_index=True)
 
 # ---------------- Tab4 ----------------
 with t4:
