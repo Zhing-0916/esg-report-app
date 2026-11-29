@@ -621,7 +621,7 @@ def index_count(ticker, year):
     return get_qdrant().count(collection_name=QDRANT_COLLECTION, count_filter=_qdrant_filter(ticker, year),
                               exact=True).count
 
-def run_scoring(tickers, mode="basic"):
+def run_scoring(tickers, mode="basic", reuse_db=None):
     """mode='basic'：TF-IDF 檢索（需已載入報告書全文）；mode='vector'：Qdrant 向量檢索。成功回傳 True。"""
     if not token:
         st.error("尚未設定 LLM（CUSTOM_API_TOKEN / API_ENDPOINT / LLM_MODEL），無法進行 RAG 評分。請先到 Streamlit 的 Secrets 設定。")
@@ -638,6 +638,8 @@ def run_scoring(tickers, mode="basic"):
                      + "）。請重新執行 build_index.py 更新。")
             return False
     year = st.session_state.get("lib_year", "")
+    if reuse_db is None:
+        reuse_db = st.session_state.get("reuse_db", True)
     bar = st.progress(0.0, text="檢索與規則評分中…")
 
     # 階段 1：檢索 + 規則評分（很快）
@@ -670,6 +672,19 @@ def run_scoring(tickers, mode="basic"):
             if top:  # 只要檢索到段落就交給 LLM 判斷，不受關鍵詞命中與否限制
                 jobs[(t, dim)] = top
         bar.progress(0.5 * (i + 1) / len(tickers), text="檢索與規則評分中…")
+
+    # 沿用資料庫已有的結果：同年度、同檢索模式，模型相同（或舊資料沒記錄模型）的構面不再呼叫 LLM
+    db_hit = {}
+    if reuse_db and year:
+        _db = load_scores_db()
+        _lab = "向量檢索" if mode == "vector" else "TF-IDF"
+        _sub = _db[(_db["年度"] == str(year)) & (_db["檢索模式"] == _lab) & _db["代碼"].isin(tickers)]
+        for h in _sub.itertuples():
+            if h.模型 in ("", model):
+                db_hit[(h.代碼, h.構面)] = h
+        for k in list(jobs):
+            if k in db_hit:
+                jobs.pop(k)
 
     # 階段 2：LLM 複核（多個請求同時送出；失敗的項目最後再單獨補跑一次）
     llm_res, llm_err = {}, {}
@@ -705,10 +720,19 @@ def run_scoring(tickers, mode="basic"):
     bar.progress(1.0, text="完成")
 
     # 階段 3：整理結果
-    rows, evidence, llm_failed, fail_reasons = [], [], 0, {}
+    rows, evidence, llm_failed, fail_reasons, reused = [], [], 0, {}, 0
     for t in tickers:
         row = {"代碼": t, "公司": COMPANIES[t], "年度": year}
         for dim in RUBRIC:
+            if (t, dim) in db_hit:  # 沿用資料庫已有的結果
+                h = db_hit[(t, dim)]
+                sim_ = pd.to_numeric(h.最高相似度, errors="coerce")
+                row[dim] = float(h.分數)
+                evidence.append({"公司": COMPANIES[t], "構面": dim, "分數": float(h.分數), "說明": h.說明,
+                                 "最高相似度": None if pd.isna(sim_) else float(sim_),
+                                 "佐證類型": h.佐證類型, "原文佐證": h.原文佐證})
+                reused += 1
+                continue
             sc_, reason, best, sim, top = base[(t, dim)]
             r = llm_res.get((t, dim))
             shown, kind = best[:300], ("關鍵詞命中" if best else "無")
@@ -747,6 +771,8 @@ def run_scoring(tickers, mode="basic"):
         st.warning(f"有 {llm_failed} 個構面的 LLM 沒有回應（已自動重試），暫用關鍵詞分數。失敗原因：{summary}。{hint}")
     if cached:
         st.caption(f"ℹ️ 其中 {cached} 個構面沿用先前成功的 LLM 結果（原文相同，未消耗額度）。")
+    if reused:
+        st.caption(f"ℹ️ 其中 {reused} 個構面沿用資料庫已有的結果，只有其餘 {len(tickers) * len(RUBRIC) - reused} 個是這次新評分。")
     st.session_state["scores"] = pd.DataFrame(rows)
     st.session_state["evidence"] = pd.DataFrame(evidence)
     st.session_state["scored_mode"] = mode
@@ -1048,6 +1074,12 @@ with t1:
         names = {r.代碼: f"{r.代碼} {COMPANIES.get(r.代碼, '')}" for r in avail.itertuples()}
         picks = st.multiselect("選擇公司（同一年度才能公平比較）", list(names), default=list(names),
                                format_func=lambda x: names[x])
+        st.checkbox("沿用資料庫已有的結果，只補評缺少的構面（節省 LLM 額度）", value=True, key="reuse_db",
+                    help="只會沿用「同年度、同檢索模式、同一個模型」的結果。想整批重新評分時，請取消勾選。")
+        _lab_ = "向量檢索" if vector_mode else "TF-IDF"
+        _have = load_scores_db()
+        _n_have = len(_have[(_have["年度"] == ly) & (_have["檢索模式"] == _lab_) & _have["代碼"].isin(picks)])
+        st.caption(f"已評分資料庫中，「{_lab_}」模式的 {ly} 年，這 {len(picks)} 家公司已有 {_n_have} / {len(picks) * len(RUBRIC)} 個構面的結果。")
         if st.button("⚡ 從資料庫載入並評分", type="primary") and picks:
             if vector_mode:
                 ready_ = []
