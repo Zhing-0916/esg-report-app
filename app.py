@@ -1006,7 +1006,7 @@ with st.sidebar:
     st.divider()
     st.subheader("🤖 LLM 評分與問答 API")
     endpoint =_get_secret("LLM_ENDPOINT", "https://api.groq.com/openai/v1/chat/completions")
-    token = _get_secret("LLM_API_KEY")
+    token = st.text_input("LLM_API_KEY", value=_get_secret("LLM_API_KEY"), type="password") 
     model = _get_secret("LLM_MODEL", "llama-3.3-70b-versatile")
     LLM_REASONING_EFFORT = _get_secret("LLM_REASONING_EFFORT", "low")
     llm_workers = st.slider("LLM 平行請求執行緒數", 1, 4, 2)
