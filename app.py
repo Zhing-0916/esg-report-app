@@ -996,21 +996,18 @@ with st.sidebar:
     if is_vec_mode:
         vec_top_k = st.slider("向量檢索 Top-K 段落數", 3, 15, 10)
         score_threshold = st.slider("語意相似度門檻", 0.30, 0.90, 0.65, 0.05)
-        qdrant_url = st.text_input("Qdrant URL", value=_get_secret("QDRANT_URL"))
-        qdrant_key = st.text_input("Qdrant API Key", value=_get_secret("QDRANT_API_KEY"), type="password")
-        qdrant_col = st.text_input("Collection 名稱", value=_get_secret("QDRANT_COLLECTION", "esg_report_chunks"))
+        qdrant_url = _get_secret("QDRANT_URL")
+        qdrant_key = _get_secret("QDRANT_API_KEY")
+        qdrant_col = _get_secret("QDRANT_COLLECTION", "esg_report_chunks")
     else:
         top_k = st.slider("TF-IDF Top-K 段落數", 3, 12, 5)
         min_sim = st.slider("最低字元相似度門檻", 0.0, 0.50, 0.0, 0.02)
 
     st.divider()
     st.subheader("🤖 LLM 評分與問答 API")
-    endpoint = st.text_input(
-        "Chat Completions Endpoint",
-        value=_get_secret("LLM_ENDPOINT", "https://api.groq.com/openai/v1/chat/completions"),
-    )
-    token = st.text_input("LLM API Key", value=_get_secret("LLM_API_KEY"), type="password")
-    model = st.text_input("模型名稱", value=_get_secret("LLM_MODEL", "llama-3.3-70b-versatile"))
+    endpoint =_get_secret("LLM_ENDPOINT", "https://api.groq.com/openai/v1/chat/completions")
+    token = _get_secret("LLM_API_KEY")
+    model = _get_secret("LLM_MODEL", "llama-3.3-70b-versatile")
     LLM_REASONING_EFFORT = _get_secret("LLM_REASONING_EFFORT", "low")
     llm_workers = st.slider("LLM 平行請求執行緒數", 1, 4, 2)
     reuse_db = st.checkbox("優先沿用 scores_db.csv 既有評分（省額度）", value=True)
