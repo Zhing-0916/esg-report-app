@@ -150,6 +150,20 @@ SCORES_DB_COLUMNS = [
     "構面", "分數", "說明", "佐證類型", "原文佐證", "更新時間"
 ]
 
+SCORE_TABLE_COLUMNS = [
+    "排名",
+    "年度",
+    "代碼",
+    "公司",
+    "PCAF 方法學",
+    "投融資碳排揭露",
+    "盤查覆蓋率",
+    "第三方確信",
+    "減碳目標",
+    "轉型機制",
+    "總分(平均)",
+]
+
 # ==============================================================================
 # 2. 頁面設定與跨工作階段快取資源
 # ==============================================================================
@@ -996,19 +1010,20 @@ with st.sidebar:
     if is_vec_mode:
         vec_top_k = st.slider("向量檢索 Top-K 段落數", 3, 15, 10)
         score_threshold = st.slider("語意相似度門檻", 0.30, 0.90, 0.65, 0.05)
-        qdrant_url = _get_secret("QDRANT_URL")
-        qdrant_key = _get_secret("QDRANT_API_KEY")
-        qdrant_col = _get_secret("QDRANT_COLLECTION", "esg_report_chunks")
     else:
         top_k = st.slider("TF-IDF Top-K 段落數", 3, 12, 5)
         min_sim = st.slider("最低字元相似度門檻", 0.0, 0.50, 0.0, 0.02)
 
-    st.divider()
-    st.subheader("🤖 LLM 評分與問答 API")
-    endpoint =_get_secret("LLM_ENDPOINT", "https://api.groq.com/openai/v1/chat/completions")
-    token = st.text_input("LLM_API_KEY", value=_get_secret("LLM_API_KEY"), type="password") 
+    # 隱藏 Qdrant 與 LLM API 連線欄位（改由背景 st.secrets / 環境變數讀取）
+    qdrant_url = _get_secret("QDRANT_URL")
+    qdrant_key = _get_secret("QDRANT_API_KEY")
+    qdrant_col = _get_secret("QDRANT_COLLECTION", "esg_report_chunks")
+    endpoint = _get_secret("LLM_ENDPOINT", "https://api.groq.com/openai/v1/chat/completions")
+    token = _get_secret("LLM_API_KEY")
     model = _get_secret("LLM_MODEL", "llama-3.3-70b-versatile")
     LLM_REASONING_EFFORT = _get_secret("LLM_REASONING_EFFORT", "low")
+
+    st.divider()
     llm_workers = st.slider("LLM 平行請求執行緒數", 1, 4, 2)
     reuse_db = st.checkbox("優先沿用 scores_db.csv 既有評分（省額度）", value=True)
 
@@ -1207,6 +1222,10 @@ def run_scoring(tickers: list, year: str, mode: str) -> bool:
     score_df = pd.DataFrame(rows)
     score_df["排名"] = score_df["總分(平均)"].rank(ascending=False, method="min").astype(int)
     score_df = score_df.sort_values(["排名", "代碼"]).reset_index(drop=True)
+    ordered_cols = [c for c in SCORE_TABLE_COLUMNS if c in score_df.columns] + [
+        c for c in score_df.columns if c not in SCORE_TABLE_COLUMNS
+    ]
+    score_df = score_df[ordered_cols]
 
     if new_db_records:
         save_scores_db(new_db_records)
@@ -1267,6 +1286,10 @@ with t1:
                 s_df = pd.DataFrame(rows)
                 s_df["排名"] = s_df["總分(平均)"].rank(ascending=False, method="min").astype(int)
                 s_df = s_df.sort_values(["排名", "代碼"]).reset_index(drop=True)
+                ordered_cols = [c for c in SCORE_TABLE_COLUMNS if c in s_df.columns] + [
+                    c for c in s_df.columns if c not in SCORE_TABLE_COLUMNS
+                ]
+                s_df = s_df[ordered_cols]
 
                 st.session_state["scores"] = s_df
                 st.session_state["evidence"] = target_sub[
@@ -1398,7 +1421,11 @@ with t2:
             ev_df = st.session_state["evidence"]
 
             st.markdown("### 📋 評分總表")
-            st.dataframe(sc_df, use_container_width=True, hide_index=True)
+            ordered_cols = [c for c in SCORE_TABLE_COLUMNS if c in sc_df.columns] + [
+                c for c in sc_df.columns if c not in SCORE_TABLE_COLUMNS
+            ]
+            sc_df_display = sc_df[ordered_cols]
+            st.dataframe(sc_df_display, use_container_width=True, hide_index=True)
 
             if os.path.exists(SCORES_DB_PATH):
                 with open(SCORES_DB_PATH, "rb") as f:
