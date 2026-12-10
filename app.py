@@ -164,6 +164,11 @@ SCORE_TABLE_COLUMNS = [
     "總分(平均)",
 ]
 
+# 相容舊版資料庫與 query_vectors.json 的構面名稱別名對應
+DIM_NAME_MAP = {
+    "投融資碳排揭露(範疇三類別15)": "投融資碳排揭露",
+}
+
 # ==============================================================================
 # 2. 頁面設定與跨工作階段快取資源
 # ==============================================================================
@@ -504,6 +509,8 @@ def load_scores_db() -> pd.DataFrame:
             df = pd.read_csv(SCORES_DB_PATH, dtype={"年度": str, "代碼": str})
             if not df.empty:
                 df["分數"] = pd.to_numeric(df["分數"], errors="coerce").fillna(0.0)
+                if "構面" in df.columns:
+                    df["構面"] = df["構面"].astype(str).str.strip().replace(DIM_NAME_MAP)
                 return df.fillna("")
         except Exception:
             pass
@@ -600,7 +607,9 @@ def retrieve_fast(chunks: list, vec, mat, query: str, top_k: int = 5, min_sim: f
 def load_query_vectors():
     if os.path.exists(QUERY_VECTORS_PATH):
         with open(QUERY_VECTORS_PATH, "r", encoding="utf-8") as f:
-            return json.load(f)
+            raw = json.load(f)
+        q_map = raw.get("queries", raw) if isinstance(raw, dict) else {}
+        return {DIM_NAME_MAP.get(k, k): v for k, v in q_map.items()}
     return {}
 
 
@@ -1019,7 +1028,7 @@ with st.sidebar:
     qdrant_key = _get_secret("QDRANT_API_KEY")
     qdrant_col = _get_secret("QDRANT_COLLECTION", "esg_report_chunks")
     endpoint = _get_secret("LLM_ENDPOINT", "https://api.groq.com/openai/v1/chat/completions")
-    token = st.text_input("LLM_API_KEY", value=_get_secret("LLM_API_KEY"), type="password")
+    token = _get_secret("LLM_API_KEY")
     model = _get_secret("LLM_MODEL", "llama-3.3-70b-versatile")
     LLM_REASONING_EFFORT = _get_secret("LLM_REASONING_EFFORT", "low")
 
