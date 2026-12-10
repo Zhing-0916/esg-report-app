@@ -1028,7 +1028,7 @@ with st.sidebar:
     qdrant_key = _get_secret("QDRANT_API_KEY")
     qdrant_col = _get_secret("QDRANT_COLLECTION", "esg_report_chunks")
     endpoint = _get_secret("LLM_ENDPOINT", "https://api.groq.com/openai/v1/chat/completions")
-    token = _get_secret("LLM_API_KEY")
+    token =  st.text_input("LLM_API_KEY", value=_get_secret("LLM_API_KEY"), type="password")
     model = _get_secret("LLM_MODEL", "llama-3.3-70b-versatile")
     LLM_REASONING_EFFORT = _get_secret("LLM_REASONING_EFFORT", "low")
 
