@@ -908,7 +908,7 @@ def ask_company_qa(
             return REFUSAL_MSG
         return ans
     except Exception as e:
-        return f"⚠️ 連線發生錯誤：{type(e).__name__}: {str(e)[:120]}"。
+        return f"⚠️ 連線發生錯誤：{type(e).__name__}: {str(e)[:120]}"
 
 
 # ==============================================================================
