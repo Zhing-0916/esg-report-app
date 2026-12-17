@@ -810,19 +810,57 @@ def ask_company_qa(
     model_name: str,
     reasoning_effort: str = "low",
 ) -> str:
-    """基於檢索到的永續報告書原文，執行單家深度剖析或多家金控跨行實績對比。"""
+    """基於檢索到的永續報告書原文，執行單家深度剖析或多家金控跨行實績對比（嚴格拒答無關問題）。"""
     context_text = build_qa_context(company_names, target_dims)
     is_multi = len(company_names) > 1
     target_label = "、".join(company_names)
+
+    # 統一的固定拒答句（遇到無關問題時，只能原封不動回這一句）
+    REFUSAL_MSG = (
+        "此問題超出目前載入的永續報告書內容範圍，或原文片段中未提及相關資訊；"
+        "本問答功能僅能依據所選報告書的內容回答，無法回答外部常識或其他無關主題。"
+    )
+
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+
+    # 【調整 1：範圍守門員】不帶舊聊天紀錄，先單獨判斷問題是否屬於這份報告書的範圍
+    gate_payload = {
+        "model": model_name,
+        "temperature": 0,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "你是嚴格的提問範圍守門員。請判斷使用者的問題是否是在詢問下方「永續報告書」或所選金控的永續揭露內容。\n"
+                    "- 若問題是一般常識（如國家有幾個州、天氣、歷史）、寫程式（如 Python 繪圖）、數學閒聊等與報告書無關的主題，請回覆 NO。\n"
+                    "- 只有在問題確實與該金控永續報告書內容相關（即使片段最後可能寫未提及），或明顯在追問上一題的報告細節（如「第幾頁？」「再說明詳細一點」），才回覆 YES。\n"
+                    "只准輸出 YES 或 NO，不要任何其他文字。\n\n"
+                    f"報告書檢索資料節錄：\n{context_text[:6000]}"
+                ),
+            },
+            {"role": "user", "content": user_question},
+        ],
+    }
+    if reasoning_effort and "gpt-oss" in str(model_name).lower():
+        gate_payload["reasoning_effort"] = reasoning_effort
+
+    try:
+        gr = requests.post(endpoint, timeout=30, headers=headers, json=gate_payload)
+        if gr.status_code == 200:
+            verdict = gr.json()["choices"][0]["message"]["content"].strip().upper()
+            if verdict.startswith("NO"):
+                return REFUSAL_MSG
+    except Exception:
+        pass  # 若守門員請求逾時，交由下方主提示詞繼續把關
 
     if is_multi:
         role_instruction = (
             f"你是臺灣金融業永續報告書比較分析專家。使用者正在橫向對比「{target_label}（{year} 年度）」的永續報告書揭露實績。\n"
             "請嚴格遵守以下原則回答：\n"
-            "1. 【絕對忠於原文】：只能根據下方提供的各家『原文片段』與『初評摘要』回答，嚴禁腦補或引用外部知識。\n"
-            "2. 【聚焦實質差異對比】：重點比較這幾家金控「真正做到的具體制度、執行深度、量化數據（tCO2e、覆蓋率 %）、方法學（PCAF、SBTi）與第三方查證」有何不同；明確指出誰已有具體落實、誰僅停留在政策宣示或缺乏證據。\n"
-            "3. 【強制公司與頁碼雙重溯源】：每一項事實後方，務必同時標註公司與頁碼，例如（玉山金，PDF 第 42 頁）。\n"
-            "4. 【誠實拒答】：若某家公司在片段中未提及相關細節，請直接寫明「該公司檢索片段未提及」。\n"
+            "1. 【絕對忠於原文】：只能根據下方提供的各家『原文片段』與『初評摘要』回答，嚴禁腦補、引用外部知識、或回答任何與報告書無關的問題（如常識、地理、寫程式）。\n"
+            f"2. 【無關或查無資料一律拒答】：若整個問題與下方資料無關，或所有片段都沒有提及相關內容，請**只**輸出這一句話，不可補充任何其他解釋：\n{REFUSAL_MSG}\n"
+            "3. 【聚焦實質差異對比】：重點比較這幾家金控「真正做到的具體制度、執行深度、量化數據（tCO2e、覆蓋率 %）、方法學（PCAF、SBTi）與第三方查證」有何不同；明確指出誰已有具體落實、誰僅停留在政策宣示或缺乏證據。\n"
+            "4. 【強制公司與頁碼雙重溯源】：每一項事實後方，務必同時標註公司與頁碼，例如（玉山金，PDF 第 42 頁）。若僅個別公司缺少某項細節，寫明「該公司檢索片段未提及」。\n"
             "5. 建議先用「Markdown 比較表」呈現核心差異，再用條列式補充關鍵細節。\n\n"
         )
     else:
@@ -830,10 +868,10 @@ def ask_company_qa(
         role_instruction = (
             f"你是臺灣金融業永續報告書深度分析助理。使用者正在查詢「{comp}（{year} 年度）」的永續報告書揭露實績。\n"
             "請嚴格遵守以下原則回答：\n"
-            "1. 【絕對忠於原文】：只能根據下方提供的『原文片段』與『初評摘要』回答，嚴禁腦補或引用外部知識。\n"
-            "2. 【區分實績與空話】：重點提煉該金控「真正做到的具體行動、已建立的制度、量化數據（如 tCO2e、覆蓋率 %）、採用的方法學（如 PCAF、SBTi）或第三方查證」。若原文僅有未來願景或原則性宣示，請明確指出「目前僅有政策方向，尚未見具體量化成果」。\n"
-            "3. 【強制頁碼溯源】：每項具體作為後方，請務必標註出處頁碼，例如（PDF 第 42 頁）。\n"
-            "4. 【誠實拒答】：若提供的片段中沒有使用者問到的資訊，請直接回答「目前檢索到的原文片段未提及此細節」。\n"
+            "1. 【絕對忠於原文】：只能根據下方提供的『原文片段』與『初評摘要』回答，嚴禁腦補、引用外部知識、或回答任何與報告書無關的問題（如常識、地理、寫程式）。\n"
+            f"2. 【無關或查無資料一律拒答】：若整個問題與下方資料無關，或提供的片段中完全沒有使用者問到的資訊，請**只**輸出這一句話，不可補充任何其他解釋：\n{REFUSAL_MSG}\n"
+            "3. 【區分實績與空話】：重點提煉該金控「真正做到的具體行動、已建立的制度、量化數據（如 tCO2e、覆蓋率 %）、採用的方法學（如 PCAF、SBTi）或第三方查證」。若原文僅有未來願景或原則性宣示，請明確指出「目前僅有政策方向，尚未見具體量化成果」。\n"
+            "4. 【強制頁碼溯源】：每項具體作為後方，請務必標註出處頁碼，例如（PDF 第 42 頁）。\n"
             "5. 請使用條列式重點與粗體字清楚排版，方便閱讀。\n\n"
         )
 
@@ -842,26 +880,35 @@ def ask_company_qa(
     messages = [{"role": "system", "content": sys_prompt}]
     for m in chat_history[-6:]:
         messages.append({"role": m["role"], "content": m["content"]})
-    messages.append({"role": "user", "content": user_question})
 
-    payload = {"model": model_name, "temperature": 0.1, "messages": messages}
+    # 【調整 2：尾端強制提醒】只在送給 AI 的訊息加提醒，畫面仍顯示原本問題
+    guarded_user_q = (
+        f"使用者問題：{user_question}\n\n"
+        "【作答前強制檢查】只能根據系統資料中的報告書片段回答；"
+        f"若此問題無關報告書（例如常識、新聞、寫程式）或片段未提及，請**只**回覆：\n{REFUSAL_MSG}"
+    )
+    messages.append({"role": "user", "content": guarded_user_q})
+
+    # temperature 改為 0，壓低模型自由發揮
+    payload = {"model": model_name, "temperature": 0, "messages": messages}
     if reasoning_effort and "gpt-oss" in str(model_name).lower():
         payload["reasoning_effort"] = reasoning_effort
 
     try:
-        r = requests.post(
-            endpoint,
-            timeout=60,
-            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-            json=payload,
-        )
+        r = requests.post(endpoint, timeout=60, headers=headers, json=payload)
         if r.status_code == 429:
             return "⚠️ 目前 LLM API 達到頻率或額度限制（HTTP 429），請稍候約 1 分鐘後再試。"
         if r.status_code >= 400:
             return f"⚠️ API 請求失敗（HTTP {r.status_code}）：{r.text[:120]}"
-        return r.json()["choices"][0]["message"]["content"]
+
+        ans = r.json()["choices"][0]["message"]["content"].strip()
+
+        # 【調整 3：防多嘴截斷】若回答內包含拒答句，只保留拒答句本身
+        if REFUSAL_MSG in ans:
+            return REFUSAL_MSG
+        return ans
     except Exception as e:
-        return f"⚠️ 連線發生錯誤：{type(e).__name__}: {str(e)[:120]}"
+        return f"⚠️ 連線發生錯誤：{type(e).__name__}: {str(e)[:120]}"。
 
 
 # ==============================================================================
