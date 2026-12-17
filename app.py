@@ -184,9 +184,8 @@ st.set_page_config(
 def get_shared_caches():
     """跨使用者共用的 LRU 全文快取（最多 40 份）與 LLM MD5 記憶體快取。"""
     return {
-        "text_cache": OrderedDict(),   # key: (ticker, year, source_id) -> {"text": str, "pages": int}
-        "llm_cache": {},               # key: (company, dim, model, md5_hash) -> dict
-        "tfidf_cache": OrderedDict(),  # key: (ticker, year, md5_hash) -> (chunks, vec, mat)
+        "text_cache": OrderedDict(),  # key: (ticker, year, source_id) -> {"text": str, "pages": int}
+        "llm_cache": {},              # key: (company, dim, model, md5_hash) -> dict
     }
 
 
@@ -604,189 +603,14 @@ def retrieve_fast(chunks: list, vec, mat, query: str, top_k: int = 5, min_sim: f
     return picked
 
 
-def _infer_query_prefix(model_name: str) -> str:
-    m = str(model_name or "").lower()
-    if "nomic" in m:
-        return "search_query: "
-    if "e5" in m:
-        return "query: "
-    return ""
-
-
 @st.cache_data(show_spinner=False)
-def load_query_vectors_meta() -> dict:
-    """讀取 query_vectors.json，同時修正舊版把 dict 當作 vector 傳入 Qdrant 的格式問題。"""
-    meta = {
-        "model": "nomic-ai/nomic-embed-text-v1.5",
-        "query_prefix": "search_query: ",
-        "queries": {},
-    }
-    if not os.path.exists(QUERY_VECTORS_PATH):
-        return meta
-    try:
+def load_query_vectors():
+    if os.path.exists(QUERY_VECTORS_PATH):
         with open(QUERY_VECTORS_PATH, "r", encoding="utf-8") as f:
             raw = json.load(f)
-        if isinstance(raw, dict):
-            if raw.get("model"):
-                meta["model"] = str(raw["model"])
-            if "query_prefix" in raw and raw["query_prefix"] is not None:
-                meta["query_prefix"] = str(raw["query_prefix"])
-            else:
-                meta["query_prefix"] = _infer_query_prefix(meta["model"])
-            q_map = raw.get("queries", raw)
-            parsed = {}
-            for k, v in q_map.items():
-                if isinstance(v, dict) and "vector" in v:
-                    parsed[DIM_NAME_MAP.get(k, k)] = v["vector"]
-                elif isinstance(v, list):
-                    parsed[DIM_NAME_MAP.get(k, k)] = v
-            meta["queries"] = parsed
-    except Exception:
-        pass
-    return meta
-
-
-def load_query_vectors() -> dict:
-    """回傳 {構面名稱: float向量 list}。"""
-    return load_query_vectors_meta().get("queries", {})
-
-
-@st.cache_resource(show_spinner=False)
-def get_qdrant_client(qdrant_url: str, qdrant_key: str):
-    """快取 QdrantClient 連線，避免每次提問都重新建立物件。"""
-    from qdrant_client import QdrantClient
-    return QdrantClient(url=qdrant_url, api_key=qdrant_key, timeout=20)
-
-
-@st.cache_resource(show_spinner="正在載入語意向量模型（首次啟動約需 20–40 秒）...")
-def get_embedder(model_name: str):
-    """懶載入與 build_index.py 相同的 SentenceTransformer 模型。"""
-    from sentence_transformers import SentenceTransformer
-    return SentenceTransformer(model_name, trust_remote_code=True)
-
-
-def embed_query_live(
-    query_text: str,
-    embed_model: str = "",
-    query_prefix: str = None,
-    embed_api_url: str = "",
-    embed_api_key: str = "",
-    embed_api_model: str = "",
-):
-    """
-    將使用者的提問即時轉成向量（與 build_index.py 同模型、同前綴、L2 正規化）。
-    若已設定 EMBED_API_URL，優先走外部 OpenAI 相容 /embeddings API（省雲端 RAM）；
-    否則使用本機懶載入的 SentenceTransformer。
-    回傳：(list[float] 或 None, error_msg)
-    """
-    q = (query_text or "").strip()
-    if not q:
-        return None, "提問內容為空，無法進行向量化。"
-
-    qv_meta = load_query_vectors_meta()
-    target_model = (embed_model or "").strip() or qv_meta["model"]
-    prefix = qv_meta["query_prefix"] if query_prefix is None else query_prefix
-    if not prefix and embed_model:
-        prefix = _infer_query_prefix(target_model)
-    full_input = f"{prefix}{q}"
-
-    # 路徑 1：外部 OpenAI 相容 Embeddings API（選填，免在免費雲端載入 PyTorch）
-    if embed_api_url:
-        try:
-            headers = {"Content-Type": "application/json"}
-            if embed_api_key:
-                headers["Authorization"] = f"Bearer {embed_api_key}"
-            api_payload = {
-                "model": (embed_api_model or "").strip() or target_model,
-                "input": [full_input],
-            }
-            resp = requests.post(embed_api_url, headers=headers, json=api_payload, timeout=30)
-            if resp.status_code >= 400:
-                return None, f"Embedding API 請求失敗（HTTP {resp.status_code}）：{resp.text[:120]}"
-            body = resp.json()
-            vec = np.asarray(body["data"][0]["embedding"], dtype=np.float32)
-            norm = float(np.linalg.norm(vec))
-            if norm > 0:
-                vec = vec / norm
-            return vec.tolist(), ""
-        except Exception as e:
-            return None, f"Embedding API 錯誤：{type(e).__name__}: {str(e)[:120]}"
-
-    # 路徑 2：本機 / Streamlit Cloud 內建載入 SentenceTransformer（與 build_index.py 100% 同源）
-    try:
-        embedder = get_embedder(target_model)
-        vec = embedder.encode([full_input], normalize_embeddings=True, show_progress_bar=False)[0]
-        return vec.tolist(), ""
-    except ImportError as e:
-        return (
-            None,
-            f"缺少向量模型套件（{e}）。請確認 requirements.txt 已安裝 sentence-transformers 與 einops，"
-            "或在 Secrets 設定 EMBED_API_URL 改用外部向量化服務。",
-        )
-    except Exception as e:
-        return None, f"提問向量化失敗：{type(e).__name__}: {str(e)[:120]}"
-
-
-def query_qdrant_with_vector(
-    ticker: str,
-    year: str,
-    query_vec: list,
-    qdrant_url: str,
-    qdrant_key: str,
-    collection: str,
-    top_k: int = 10,
-    score_threshold: float = 0.65,
-    probe_max_if_empty: bool = False,
-):
-    """
-    以任意查詢向量向 Qdrant 檢索特定公司與年度的片段，並強制套用 score_threshold。
-    回傳：(picked=[(chunk, score), ...], max_score_or_None, error_msg)
-    注意：probe_max_if_empty=True 時，僅在 0 命中時額外查詢最高數值供診斷顯示，絕不將未達標原文傳給 LLM。
-    """
-    if not qdrant_url or not qdrant_key:
-        return [], None, "尚未設定 Qdrant URL 或 API Key"
-    if not query_vec or not isinstance(query_vec, list):
-        return [], None, "查詢向量格式不正確（需為數值 list）"
-
-    try:
-        from qdrant_client.models import FieldCondition, Filter, MatchValue
-
-        client = get_qdrant_client(qdrant_url, qdrant_key)
-        q_filter = Filter(
-            must=[
-                FieldCondition(key="ticker", match=MatchValue(value=ticker)),
-                FieldCondition(key="year", match=MatchValue(value=str(year))),
-            ]
-        )
-        res = client.query_points(
-            collection_name=collection,
-            query=query_vec,
-            query_filter=q_filter,
-            limit=top_k,
-            score_threshold=score_threshold,
-            with_payload=True,
-        )
-        picked = []
-        for pt in res.points:
-            pl = pt.payload or {}
-            pno = pl.get("page", "?")
-            txt = pl.get("text", "")
-            picked.append((f"[p{pno}] {txt}", float(pt.score)))
-
-        max_score = picked[0][1] if picked else None
-        if not picked and probe_max_if_empty:
-            probe = client.query_points(
-                collection_name=collection,
-                query=query_vec,
-                query_filter=q_filter,
-                limit=1,
-                with_payload=False,
-            )
-            if probe.points:
-                max_score = float(probe.points[0].score)
-        return picked, max_score, ""
-    except Exception as e:
-        return [], None, f"Qdrant 查詢錯誤：{type(e).__name__}: {str(e)[:120]}"
+        q_map = raw.get("queries", raw) if isinstance(raw, dict) else {}
+        return {DIM_NAME_MAP.get(k, k): v for k, v in q_map.items()}
+    return {}
 
 
 def vector_retrieve(
@@ -799,59 +623,41 @@ def vector_retrieve(
     top_k: int = 10,
     score_threshold: float = 0.65,
 ):
-    """讀取離線預計算的 query_vectors.json，向 Qdrant Cloud 查詢構面最相關片段（步驟 2 評分用）。"""
+    """讀取離線預計算的 query_vectors.json，向 Qdrant Cloud 查詢語意最相關片段。"""
     qvecs = load_query_vectors()
     if dim not in qvecs:
         return [], "query_vectors.json 缺少該構面向量，請先執行 build_index.py"
-    picked, _, err = query_qdrant_with_vector(
-        ticker, year, qvecs[dim], qdrant_url, qdrant_key, collection,
-        top_k=top_k, score_threshold=score_threshold, probe_max_if_empty=False,
-    )
-    return picked, err
+    if not qdrant_url or not qdrant_key:
+        return [], "尚未設定 Qdrant URL 或 API Key"
 
+    try:
+        from qdrant_client import QdrantClient
+        from qdrant_client.models import FieldCondition, Filter, MatchValue
 
-def retrieve_tfidf_cached(
-    ticker: str,
-    year: str,
-    full_text: str,
-    query_text: str,
-    top_k: int = 5,
-    min_sim: float = 0.06,
-):
-    """以快取的 TF-IDF 矩陣即時搜尋已載入的整本 PDF，並回傳最高相似度供門檻診斷。"""
-    if not full_text:
-        return [], None
-    txt_hash = hashlib.md5(full_text.encode("utf-8")).hexdigest()
-    cache_key = (ticker, str(year), txt_hash)
-    tf_cache = SHARED["tfidf_cache"]
-    if cache_key in tf_cache:
-        tf_cache.move_to_end(cache_key)
-        chunks, vec, mat = tf_cache[cache_key]
-    else:
-        chunks = split_paragraphs(full_text, size=500, overlap=50)
-        if not chunks:
-            return [], None
-        vec, mat = make_tfidf(chunks)
-        tf_cache[cache_key] = (chunks, vec, mat)
-        tf_cache.move_to_end(cache_key)
-        while len(tf_cache) > 20:
-            tf_cache.popitem(last=False)
-
-    q_vec = vec.transform([_strip_punct(query_text)])
-    sims = cosine_similarity(q_vec, mat).ravel()
-    if len(sims) == 0:
-        return [], None
-    order = np.argsort(-sims)
-    max_score = float(sims[order[0]])
-    picked = []
-    for idx in order:
-        sc = float(sims[idx])
-        if sc < min_sim or sc <= 0.0:
-            break
-        picked.append((chunks[idx], sc))
-        if len(picked) >= top_k:
-            break
-    return picked, max_score
+        client = QdrantClient(url=qdrant_url, api_key=qdrant_key, timeout=20)
+        q_filter = Filter(
+            must=[
+                FieldCondition(key="ticker", match=MatchValue(value=ticker)),
+                FieldCondition(key="year", match=MatchValue(value=str(year))),
+            ]
+        )
+        res = client.query_points(
+            collection_name=collection,
+            query=qvecs[dim],
+            query_filter=q_filter,
+            limit=top_k,
+            score_threshold=score_threshold,
+            with_payload=True,
+        )
+        picked = []
+        for pt in res.points:
+            pl = pt.payload or {}
+            pno = pl.get("page", "?")
+            txt = pl.get("text", "")
+            picked.append((f"[p{pno}] {txt}", float(pt.score)))
+        return picked, ""
+    except Exception as e:
+        return [], f"Qdrant 查詢錯誤：{type(e).__name__}: {str(e)[:120]}"
 
 
 def rule_score(chunks: list, keywords: list):
@@ -993,190 +799,6 @@ def build_qa_context(company_names: list, target_dims: list) -> str:
     return "\n\n".join(company_blocks)
 
 
-QA_REFUSAL_MSG = (
-    "此問題超出目前所選永續報告書的檢索範圍，或在已載入的報告書中找不到達到相似度門檻的相關段落；"
-    "本問答僅能依據報告書原文回答，無法回答外部常識或其他無關主題。"
-)
-
-
-def _extract_page_num(chunk_text: str):
-    m = re.match(r"^\[p(\d+)\]", chunk_text or "")
-    return int(m.group(1)) if m else None
-
-
-def retrieve_qa_context(
-    company_names: list,
-    year: str,
-    search_query: str,
-    use_vec: bool,
-    qdrant_url: str = "",
-    qdrant_key: str = "",
-    qdrant_col: str = "esg_report_chunks",
-    vec_top_k: int = 10,
-    score_threshold: float = 0.65,
-    tfidf_top_k: int = 6,
-    tfidf_min_sim: float = 0.06,
-    embed_model: str = "",
-    embed_api_url: str = "",
-    embed_api_key: str = "",
-    embed_api_model: str = "",
-):
-    """
-    針對使用者當次提問執行「即時檢索」：
-    - 向量模式：重新向量化提問 → 重新查詢 Qdrant（依 ticker + year 過濾）→ 強制檢查 score_threshold。
-    - TF-IDF 模式：以快取 TF-IDF 矩陣重新搜尋已載入的整本 PDF → 強制檢查 min_sim。
-    失敗時一律 Fail Closed（不放行交給 LLM）。
-    """
-    name_to_ticker = {v: k for k, v in COMPANIES.items()}
-    meta = {
-        "mode": "Qdrant 向量檢索" if use_vec else "TF-IDF 全文檢索",
-        "search_query": search_query,
-        "top_k": int(vec_top_k if use_vec else tfidf_top_k),
-        "threshold": float(score_threshold if use_vec else tfidf_min_sim),
-        "valid_pages": {},
-        "retrieved": {},
-        "max_scores": {},
-        "errors": {},
-        "missing_companies": [],
-        "total_hits": 0,
-        "fatal_error": "",
-        "blocked": False,
-        "llm_called": False,
-    }
-
-    if use_vec:
-        if not qdrant_url or not qdrant_key:
-            meta["fatal_error"] = "尚未設定 Qdrant URL 或 API Key，無法執行即時向量檢索（已攔截，未呼叫 LLM）。"
-            return "", meta
-        q_vec, e_err = embed_query_live(
-            search_query,
-            embed_model=embed_model,
-            embed_api_url=embed_api_url,
-            embed_api_key=embed_api_key,
-            embed_api_model=embed_api_model,
-        )
-        if e_err or not q_vec:
-            meta["fatal_error"] = f"{e_err or '無法產生提問向量'}（已攔截，未呼叫 LLM）"
-            return "", meta
-
-        blocks = []
-        for comp in company_names:
-            ticker = name_to_ticker.get(comp, "")
-            if not ticker:
-                meta["missing_companies"].append(comp)
-                meta["valid_pages"][comp] = set()
-                meta["retrieved"][comp] = []
-                continue
-            picked, max_sc, q_err = query_qdrant_with_vector(
-                ticker=ticker,
-                year=str(year),
-                query_vec=q_vec,
-                qdrant_url=qdrant_url,
-                qdrant_key=qdrant_key,
-                collection=qdrant_col,
-                top_k=vec_top_k,
-                score_threshold=score_threshold,
-                probe_max_if_empty=True,
-            )
-            meta["max_scores"][comp] = max_sc
-            meta["retrieved"][comp] = picked
-            if q_err:
-                meta["errors"][comp] = q_err
-                meta["valid_pages"][comp] = set()
-                blocks.append(f"==================== 【{comp}】 ====================\n（Qdrant 查詢失敗：{q_err}）")
-                continue
-
-            pages = {p for ch, _ in picked if (p := _extract_page_num(ch)) is not None}
-            meta["valid_pages"][comp] = pages
-            meta["total_hits"] += len(picked)
-            if not picked:
-                blocks.append(
-                    f"==================== 【{comp}】 ====================\n"
-                    f"（沒有任何段落達到語意相似度門檻 {score_threshold:.2f}）"
-                )
-            else:
-                chunk_lines = [f"[相似度 {sc:.3f}] {ch}" for ch, sc in picked]
-                blocks.append(f"==================== 【{comp}】 ====================\n" + "\n\n".join(chunk_lines))
-
-        if len(meta["errors"]) == len(company_names):
-            first_err = next(iter(meta["errors"].values()))
-            meta["fatal_error"] = f"Qdrant 查詢失敗：{first_err}（已攔截，未呼叫 LLM）"
-        return "\n\n".join(blocks), meta
-
-    # TF-IDF 全文即時檢索
-    loaded_texts = st.session_state.get("loaded_texts", {})
-    blocks = []
-    for comp in company_names:
-        ticker = name_to_ticker.get(comp, "")
-        full_txt = loaded_texts.get(ticker, "")
-        if not full_txt:
-            meta["missing_companies"].append(comp)
-            meta["valid_pages"][comp] = set()
-            meta["retrieved"][comp] = []
-            meta["max_scores"][comp] = None
-            blocks.append(f"==================== 【{comp}】 ====================\n（尚未載入整本 PDF 檔案）")
-            continue
-
-        picked, max_sc = retrieve_tfidf_cached(
-            ticker, str(year), full_txt, search_query, top_k=tfidf_top_k, min_sim=tfidf_min_sim
-        )
-        meta["max_scores"][comp] = max_sc
-        meta["retrieved"][comp] = picked
-        pages = {p for ch, _ in picked if (p := _extract_page_num(ch)) is not None}
-        meta["valid_pages"][comp] = pages
-        meta["total_hits"] += len(picked)
-        if not picked:
-            blocks.append(
-                f"==================== 【{comp}】 ====================\n"
-                f"（沒有任何段落達到字元相似度門檻 {tfidf_min_sim:.2f}）"
-            )
-        else:
-            chunk_lines = [f"[相似度 {sc:.3f}] {ch}" for ch, sc in picked]
-            blocks.append(f"==================== 【{comp}】 ====================\n" + "\n\n".join(chunk_lines))
-
-    if len(meta["missing_companies"]) == len(company_names):
-        meta["fatal_error"] = (
-            f"目前在 TF-IDF 模式下尚未載入「{'、'.join(company_names)}」的整本 PDF 檔案。"
-            "請先回到「步驟 1」載入 PDF，或將側邊欄切換至「向量檢索模式（Qdrant Cloud）」以即時查詢已建立索引的報告書。"
-        )
-    return "\n\n".join(blocks), meta
-
-
-def _verify_citations(answer: str, company_names: list, valid_pages: dict) -> list:
-    """分開核對每家公司引用的 PDF 頁碼是否真的出現在該公司本次檢索到的片段內。"""
-    warnings = []
-    if not answer or not company_names:
-        return warnings
-
-    comp_union = "|".join(re.escape(c) for c in company_names)
-    pat_pair = re.compile(rf"[（(]\s*({comp_union})\s*[，,]\s*PDF\s*第\s*([\d、,\s]+)\s*頁")
-    bad_by_comp = {}
-    matched_spans = []
-    for m in pat_pair.finditer(answer):
-        comp, p_str = m.group(1), m.group(2)
-        matched_spans.append(m.span())
-        allowed = valid_pages.get(comp, set())
-        for p in re.findall(r"\d+", p_str):
-            p_int = int(p)
-            if p_int not in allowed:
-                bad_by_comp.setdefault(comp, set()).add(p_int)
-
-    # 單家模式下，也檢查未寫公司名稱的「PDF 第 N 頁」
-    if len(company_names) == 1:
-        comp = company_names[0]
-        allowed = valid_pages.get(comp, set())
-        for m in re.finditer(r"PDF\s*第\s*(\d+)\s*頁", answer):
-            if any(s <= m.start() < e for s, e in matched_spans):
-                continue
-            p_int = int(m.group(1))
-            if p_int not in allowed:
-                bad_by_comp.setdefault(comp, set()).add(p_int)
-
-    for comp, bad_pages in bad_by_comp.items():
-        warnings.append(f"{comp}：{sorted(bad_pages)}")
-    return warnings
-
-
 def ask_company_qa(
     company_names: list,
     year: str,
@@ -1187,68 +809,9 @@ def ask_company_qa(
     token: str,
     model_name: str,
     reasoning_effort: str = "low",
-    *,
-    search_query: str = None,
-    use_vec: bool = True,
-    qdrant_url: str = "",
-    qdrant_key: str = "",
-    qdrant_col: str = "esg_report_chunks",
-    vec_top_k: int = 10,
-    score_threshold: float = 0.65,
-    tfidf_top_k: int = 6,
-    tfidf_min_sim: float = 0.06,
-    embed_model: str = "",
-    embed_api_url: str = "",
-    embed_api_key: str = "",
-    embed_api_model: str = "",
-):
-    """
-    先針對提問即時檢索（重新向量化 + 重搜 Qdrant + 檢查 score_threshold，或 TF-IDF 重搜整本 PDF），
-    若無段落達標則直接攔截（不呼叫 LLM）；達標才將本次檢索片段交給 LLM 回答並逐家驗證頁碼。
-    回傳：(answer_str, meta_dict)
-    """
-    effective_q = (search_query or user_question).strip()
-    context_text, meta = retrieve_qa_context(
-        company_names=company_names,
-        year=year,
-        search_query=effective_q,
-        use_vec=use_vec,
-        qdrant_url=qdrant_url,
-        qdrant_key=qdrant_key,
-        qdrant_col=qdrant_col,
-        vec_top_k=vec_top_k,
-        score_threshold=score_threshold,
-        tfidf_top_k=tfidf_top_k,
-        tfidf_min_sim=tfidf_min_sim,
-        embed_model=embed_model,
-        embed_api_url=embed_api_url,
-        embed_api_key=embed_api_key,
-        embed_api_model=embed_api_model,
-    )
-
-    # 【硬性攔截 1】設定錯誤 / 向量化失敗 / 缺少檔案 → Fail Closed，不呼叫 LLM
-    if meta["fatal_error"]:
-        meta["blocked"] = True
-        return f"⚠️ {meta['fatal_error']}", meta
-
-    # 【硬性攔截 2】所有公司都 0 段落達到相似度門檻 → 直接拒答，完全不呼叫 LLM
-    if meta["total_hits"] == 0:
-        meta["blocked"] = True
-        score_notes = []
-        for comp in company_names:
-            ms = meta["max_scores"].get(comp)
-            if comp in meta["missing_companies"]:
-                score_notes.append(f"{comp} 未載入")
-            elif ms is None:
-                score_notes.append(f"{comp} 無候選段落")
-            else:
-                score_notes.append(f"{comp} 最高 {ms:.3f}")
-        diag = (
-            f"\n\n> 🛡️ **已於檢索層攔截（未呼叫 LLM）** ｜ 模式：{meta['mode']} ｜ "
-            f"門檻：`{meta['threshold']:.2f}` ｜ {' ｜ '.join(score_notes)}"
-        )
-        return QA_REFUSAL_MSG + diag, meta
-
+) -> str:
+    """基於檢索到的永續報告書原文，執行單家深度剖析或多家金控跨行實績對比。"""
+    context_text = build_qa_context(company_names, target_dims)
     is_multi = len(company_names) > 1
     target_label = "、".join(company_names)
 
@@ -1256,10 +819,10 @@ def ask_company_qa(
         role_instruction = (
             f"你是臺灣金融業永續報告書比較分析專家。使用者正在橫向對比「{target_label}（{year} 年度）」的永續報告書揭露實績。\n"
             "請嚴格遵守以下原則回答：\n"
-            "1. 【絕對忠於本次檢索原文】：只能根據下方提供的各家『本次即時檢索原文片段』回答，嚴禁腦補、引用外部知識，或回答與報告書無關的問題（如常識、地理、寫程式）。\n"
-            f"2. 【無關或片段未提及一律拒答】：若整個問題與下方片段無關或沒有足夠證據回答，請**只**輸出這一句話，不可補充任何其他解釋：\n{QA_REFUSAL_MSG}\n"
-            "3. 【聚焦實質差異對比】：重點比較這幾家金控「真正做到的具體制度、執行深度、量化數據（tCO2e、覆蓋率 %）、方法學（PCAF、SBTi）與第三方查證」有何不同；明確指出誰已有具體落實、誰僅停留在政策宣示或缺乏證據。\n"
-            "4. 【強制公司與頁碼雙重溯源】：每一項事實後方，務必同時標註公司與頁碼，例如（玉山金，PDF 第 42 頁），且頁碼必須來自該公司原文開頭的 [pN] 標記。若某家公司無達標片段或未提及細節，寫明「該公司本次檢索片段未提及」。\n"
+            "1. 【絕對忠於原文】：只能根據下方提供的各家『原文片段』與『初評摘要』回答，嚴禁腦補或引用外部知識。\n"
+            "2. 【聚焦實質差異對比】：重點比較這幾家金控「真正做到的具體制度、執行深度、量化數據（tCO2e、覆蓋率 %）、方法學（PCAF、SBTi）與第三方查證」有何不同；明確指出誰已有具體落實、誰僅停留在政策宣示或缺乏證據。\n"
+            "3. 【強制公司與頁碼雙重溯源】：每一項事實後方，務必同時標註公司與頁碼，例如（玉山金，PDF 第 42 頁）。\n"
+            "4. 【誠實拒答】：若某家公司在片段中未提及相關細節，請直接寫明「該公司檢索片段未提及」。\n"
             "5. 建議先用「Markdown 比較表」呈現核心差異，再用條列式補充關鍵細節。\n\n"
         )
     else:
@@ -1267,36 +830,24 @@ def ask_company_qa(
         role_instruction = (
             f"你是臺灣金融業永續報告書深度分析助理。使用者正在查詢「{comp}（{year} 年度）」的永續報告書揭露實績。\n"
             "請嚴格遵守以下原則回答：\n"
-            "1. 【絕對忠於本次檢索原文】：只能根據下方提供的『本次即時檢索原文片段』回答，嚴禁腦補、引用外部知識，或回答與報告書無關的問題（如常識、地理、寫程式）。\n"
-            f"2. 【無關或片段未提及一律拒答】：若整個問題與下方片段無關或沒有足夠證據回答，請**只**輸出這一句話，不可補充任何其他解釋：\n{QA_REFUSAL_MSG}\n"
-            "3. 【區分實績與空話】：重點提煉該金控「真正做到的具體行動、已建立的制度、量化數據（如 tCO2e、覆蓋率 %）、採用的方法學（如 PCAF、SBTi）或第三方查證」。若原文僅有未來願景或原則性宣示，請明確指出「目前僅有政策方向，尚未見具體量化成果」。\n"
-            "4. 【強制頁碼溯源】：每項具體作為後方，務必標註出處頁碼，例如（PDF 第 42 頁），且頁碼必須來自原文開頭的 [pN] 標記。\n"
+            "1. 【絕對忠於原文】：只能根據下方提供的『原文片段』與『初評摘要』回答，嚴禁腦補或引用外部知識。\n"
+            "2. 【區分實績與空話】：重點提煉該金控「真正做到的具體行動、已建立的制度、量化數據（如 tCO2e、覆蓋率 %）、採用的方法學（如 PCAF、SBTi）或第三方查證」。若原文僅有未來願景或原則性宣示，請明確指出「目前僅有政策方向，尚未見具體量化成果」。\n"
+            "3. 【強制頁碼溯源】：每項具體作為後方，請務必標註出處頁碼，例如（PDF 第 42 頁）。\n"
+            "4. 【誠實拒答】：若提供的片段中沒有使用者問到的資訊，請直接回答「目前檢索到的原文片段未提及此細節」。\n"
             "5. 請使用條列式重點與粗體字清楚排版，方便閱讀。\n\n"
         )
 
-    sys_prompt = role_instruction + f"以下是針對本次提問即時檢索且通過相似度門檻的原文片段：\n{context_text}"
+    sys_prompt = role_instruction + f"以下是各構面檢索資料：\n{context_text}"
 
     messages = [{"role": "system", "content": sys_prompt}]
-    # 只帶入未被攔截、且屬於正常問答的歷史對話（避免無關或拒答紀錄干擾模型）
-    clean_hist = [
-        m for m in chat_history
-        if not m.get("meta", {}).get("blocked") and not m.get("meta", {}).get("llm_refused")
-    ]
-    for m in clean_hist[-6:]:
+    for m in chat_history[-6:]:
         messages.append({"role": m["role"], "content": m["content"]})
+    messages.append({"role": "user", "content": user_question})
 
-    guarded_user_q = (
-        f"使用者問題：{user_question}\n\n"
-        "【作答前強制檢查】只能根據系統資料中本次檢索到的報告書片段回答；"
-        f"若片段內容不足以回答，或問題與報告書無關，請**只**回覆：\n{QA_REFUSAL_MSG}"
-    )
-    messages.append({"role": "user", "content": guarded_user_q})
-
-    payload = {"model": model_name, "temperature": 0, "messages": messages}
+    payload = {"model": model_name, "temperature": 0.1, "messages": messages}
     if reasoning_effort and "gpt-oss" in str(model_name).lower():
         payload["reasoning_effort"] = reasoning_effort
 
-    meta["llm_called"] = True
     try:
         r = requests.post(
             endpoint,
@@ -1305,27 +856,12 @@ def ask_company_qa(
             json=payload,
         )
         if r.status_code == 429:
-            return "⚠️ 目前 LLM API 達到頻率或額度限制（HTTP 429），請稍候約 1 分鐘後再試。", meta
+            return "⚠️ 目前 LLM API 達到頻率或額度限制（HTTP 429），請稍候約 1 分鐘後再試。"
         if r.status_code >= 400:
-            return f"⚠️ API 請求失敗（HTTP {r.status_code}）：{r.text[:120]}", meta
-
-        ans = r.json()["choices"][0]["message"]["content"].strip()
-        if QA_REFUSAL_MSG in ans:
-            meta["llm_refused"] = True
-            return QA_REFUSAL_MSG, meta
-
-        # 【後置核對】逐家驗證引用頁碼是否真的出現在該公司本次檢索到的片段中
-        bad_citations = _verify_citations(ans, company_names, meta["valid_pages"])
-        if bad_citations:
-            meta["citation_warnings"] = bad_citations
-            ans += (
-                "\n\n> ⚠️ *頁碼核對提醒：回答中出現未在本次檢索片段內的頁碼（"
-                + "；".join(bad_citations)
-                + "），請展開下方原文核對。*"
-            )
-        return ans, meta
+            return f"⚠️ API 請求失敗（HTTP {r.status_code}）：{r.text[:120]}"
+        return r.json()["choices"][0]["message"]["content"]
     except Exception as e:
-        return f"⚠️ 連線發生錯誤：{type(e).__name__}: {str(e)[:120]}", meta
+        return f"⚠️ 連線發生錯誤：{type(e).__name__}: {str(e)[:120]}"
 
 
 # ==============================================================================
@@ -1482,21 +1018,15 @@ with st.sidebar:
 
     if is_vec_mode:
         vec_top_k = st.slider("向量檢索 Top-K 段落數", 3, 15, 10)
-        score_threshold = st.slider("語意相似度門檻（同步套用至評分與問答）", 0.30, 0.90, 0.65, 0.05)
-        top_k, min_sim = 5, 0.0
+        score_threshold = st.slider("語意相似度門檻", 0.30, 0.90, 0.65, 0.05)
     else:
         top_k = st.slider("TF-IDF Top-K 段落數", 3, 12, 5)
-        min_sim = st.slider("最低字元相似度門檻（同步套用至評分與問答）", 0.0, 0.50, 0.0, 0.02)
-        vec_top_k, score_threshold = 10, 0.65
+        min_sim = st.slider("最低字元相似度門檻", 0.0, 0.50, 0.0, 0.02)
 
     # 隱藏 Qdrant 與 LLM API 連線欄位（改由背景 st.secrets / 環境變數讀取）
     qdrant_url = _get_secret("QDRANT_URL")
     qdrant_key = _get_secret("QDRANT_API_KEY")
     qdrant_col = _get_secret("QDRANT_COLLECTION", "esg_report_chunks")
-    embed_model_cfg = _get_secret("EMBED_MODEL")
-    embed_api_url = _get_secret("EMBED_API_URL")
-    embed_api_key = _get_secret("EMBED_API_KEY")
-    embed_api_model = _get_secret("EMBED_API_MODEL")
     endpoint = _get_secret("LLM_ENDPOINT", "https://api.groq.com/openai/v1/chat/completions")
     token =  st.text_input("LLM_API_KEY", value=_get_secret("LLM_API_KEY"), type="password")
     model = _get_secret("LLM_MODEL", "llama-3.3-70b-versatile")
@@ -2049,68 +1579,19 @@ with t4:
                 st.plotly_chart(fig_dd, use_container_width=True)
 
 
-# ---------------- Tab 5：報告書實績問答（即時重檢索 + 單選／多選雙模式） ----------------
-def _render_qa_meta_expander(meta: dict):
-    """在每則 AI 回覆下方呈現本次即時檢索到的片段、頁碼與相似度分數。"""
-    if not meta:
-        return
-    mode_lbl = meta.get("mode", "")
-    thr = meta.get("threshold", 0.0)
-    hits = meta.get("total_hits", 0)
-    blocked = meta.get("blocked", False)
-    status_str = "已於檢索層攔截（未呼叫 LLM）" if blocked else f"共命中 {hits} 段（門檻 {thr:.2f}）"
-    with st.expander(f"🔎 檢視本次即時檢索結果：{mode_lbl} ｜ {status_str}"):
-        st.caption(f"檢索問句：`{meta.get('search_query', '')}`")
-        if meta.get("fatal_error"):
-            st.error(meta["fatal_error"])
-        for comp, items in meta.get("retrieved", {}).items():
-            ms = meta.get("max_scores", {}).get(comp)
-            ms_txt = f"{ms:.3f}" if ms is not None else "無"
-            if comp in meta.get("errors", {}):
-                st.markdown(f"**【{comp}】** 查詢錯誤：{meta['errors'][comp]}")
-            elif not items:
-                st.markdown(f"**【{comp}】** 0 段達標（最高相似度：`{ms_txt}`，門檻：`{thr:.2f}`）")
-            else:
-                st.markdown(f"**【{comp}】** 命中 **{len(items)}** 段（最高相似度：`{ms_txt}`，門檻：`{thr:.2f}`）")
-                for ch, sc in items:
-                    st.text(f"[相似度 {sc:.3f}] {ch}")
-
-
+# ---------------- Tab 5：報告書實績問答（單選 + 多選對比雙模式） ----------------
 with t5:
-    st.subheader("💬 報告書原文實績問答（每次提問即時檢索 ＋ 門檻攔截）")
-    st.caption("每次提問都會重新檢索報告書原文並檢查相似度門檻：未達門檻將直接攔截、不會交給 LLM；達標才將本次原文片段送給 LLM 作答並核對頁碼。")
+    st.subheader("💬 報告書原文實績問答（單家深度剖析 ／ 多家跨行對比）")
+    st.caption("根據各構面抓到的報告書原文，由 AI 幫你過濾空泛宣示、提煉真正落地的具體作為，或直接橫向對比多家金控的實績差異。")
 
-    has_scores = "scores" in st.session_state
-    ready_tickers = st.session_state.get("ready_tickers", [])
-
-    if not has_scores and not ready_tickers:
-        st.info("請先在「步驟 1」載入已評分資料庫，或選取並載入至少一家金控的永續報告書。")
+    if "scores" not in st.session_state or "evidence" not in st.session_state:
+        st.info("請先在「步驟 1」載入已評分資料庫，或完成「步驟 2」RAG 評分。")
     elif not token:
         st.error("尚未設定 LLM API Key，無法啟用互動問答功能。")
     else:
-        if has_scores:
-            sc_df = st.session_state["scores"]
-            avail_companies = sc_df["公司"].tolist()
-            qa_year = st.session_state.get("lib_year", sc_df["年度"].iloc[0] if "年度" in sc_df.columns else "2024")
-        else:
-            sc_df = pd.DataFrame()
-            avail_companies = [COMPANIES[t] for t in ready_tickers if t in COMPANIES]
-            qa_year = st.session_state.get("lib_year", "2024")
-
-        qa_tfidf_min_sim = max(float(min_sim), 0.06) if not is_vec_mode else float(min_sim)
-        if is_vec_mode:
-            st.info(
-                f"📡 **目前即時檢索軌道：Qdrant 向量檢索**（每次提問重新向量化並重查 Qdrant）｜ "
-                f"年度：`{qa_year}` ｜ Top-K：`{vec_top_k}` ｜ 門檻 `score_threshold`：**`{score_threshold:.2f}`**"
-            )
-            if not qdrant_url or not qdrant_key:
-                st.warning("尚未偵測到 `QDRANT_URL` / `QDRANT_API_KEY`，送出問題時將自動攔截（不會繞過檢索交給 LLM）。")
-        else:
-            note_extra = "（側邊欄原設 0.00，問答自動保底 0.06 以過濾無關問題）" if float(min_sim) < 0.06 else ""
-            st.info(
-                f"📄 **目前即時檢索軌道：TF-IDF 整本 PDF 全文檢索** ｜ "
-                f"年度：`{qa_year}` ｜ Top-K：`{top_k}` ｜ 門檻 `min_sim`：**`{qa_tfidf_min_sim:.2f}`** {note_extra}"
-            )
+        sc_df = st.session_state["scores"]
+        avail_companies = sc_df["公司"].tolist()
+        qa_year = st.session_state.get("lib_year", sc_df["年度"].iloc[0] if "年度" in sc_df.columns else "")
 
         qa_mode = st.radio(
             "選擇分析模式",
@@ -2134,7 +1615,7 @@ with t5:
             selected_companies = [sel_one] if sel_one else []
 
         sel_dims = col_d.multiselect(
-            "上方分數摘要顯示構面（問答將即時檢索整本報告書，不限於 6 構面）",
+            "納入參考的評分構面（預設全選）",
             list(RUBRIC.keys()),
             default=list(RUBRIC.keys()),
             key="qa_dims_sel",
@@ -2142,52 +1623,47 @@ with t5:
 
         if is_multi_mode and len(selected_companies) < 2:
             st.warning("請至少選擇 **2 家金控**才能進行跨行對比（若目前僅載入 1 家，請先回「步驟 1」載入更多公司）。")
-        elif not selected_companies:
-            st.warning("請確認已選擇至少一家金控。")
+        elif not selected_companies or not sel_dims:
+            st.warning("請確認已選擇至少一家金控與一個評分構面。")
         else:
             if is_multi_mode and len(selected_companies) > 4:
-                st.caption("⚠️ 提醒：同時對比超過 4 家金控會送出較多文字，若遇到 API Token 限制，建議減少選取家數或調低 Top-K。")
+                st.caption("⚠️ 提醒：同時對比超過 4 家金控會送出較多文字，若遇到 API Token 限制，建議減少選取家數或勾選特定構面。")
 
-            if has_scores and sel_dims:
-                sub_sc = sc_df[sc_df["公司"].isin(selected_companies)].set_index("公司").reindex(selected_companies)
-                for comp_name, comp_row in sub_sc.iterrows():
-                    st.caption(
-                        f"📌 **{comp_name}（{qa_year} 年）** 總平均：**{comp_row['總分(平均)']} / 5 分** ｜ "
-                        + " ｜ ".join(f"{d}：{comp_row[d]}分" for d in sel_dims if d in comp_row)
-                    )
+            sub_sc = sc_df[sc_df["公司"].isin(selected_companies)].set_index("公司").reindex(selected_companies)
+            for comp_name, comp_row in sub_sc.iterrows():
+                st.caption(
+                    f"📌 **{comp_name}（{qa_year} 年）** 總平均：**{comp_row['總分(平均)']} / 5 分** ｜ "
+                    + " ｜ ".join(f"{d}：{comp_row[d]}分" for d in sel_dims)
+                )
+
+            with st.expander("📄 檢視本次提供給 AI 的原文佐證素材"):
+                st.text(build_qa_context(selected_companies, sel_dims))
 
             qa_store = st.session_state.setdefault("qa_histories", {})
             mode_tag = "cmp" if is_multi_mode else "single"
             chat_key = f"{qa_year}_{mode_tag}_{'_'.join(sorted(selected_companies))}"
             history = qa_store.setdefault(chat_key, [])
 
-            st.markdown("**⚡ 一鍵快速提問（同樣執行即時檢索）：**")
+            st.markdown("**⚡ 一鍵快速提問：**")
             b1, b2, b3, b4 = st.columns([2.2, 2.2, 2.2, 1])
             preset_q = None
-            preset_search_q = None
             target_str = "、".join(selected_companies)
 
             if is_multi_mode:
                 if b1.button("⚖️ 實績大比拼：各家真正做到的差異？", use_container_width=True):
-                    preset_q = f"請根據{target_str}本次檢索到的報告書原文，橫向對比他們「真正已經落實的具體制度與行動」有什麼差異？請用表格搭配重點說明並標註公司與頁碼。"
-                    preset_search_q = "PCAF 方法學 範疇三 投融資碳排 減碳目標 第三方確信 高碳排 撤資 制度"
+                    preset_q = f"請根據{target_str}在所選構面的原文片段，橫向對比他們「真正已經落實的具體制度與行動」有什麼差異？請用表格搭配重點說明並標註公司與頁碼。"
                 if b2.button("🏆 領先與落後：誰的數據與查證最完整？", use_container_width=True):
                     preset_q = f"請比較{target_str}的揭露深度：哪幾家有提出具體數據、方法學與第三方查證？哪幾家目前還停留在原則性宣示或證據不足？"
-                    preset_search_q = "第三方確信 有限確信 合理確信 ISAE 3000 ISO 14064 資料品質分數 PCAF"
                 if b3.button("📊 量化指標橫向對照（碳排／覆蓋率／目標）", use_container_width=True):
                     preset_q = f"請把{target_str}在原文片段中提到的所有量化數據（例如範疇三碳排 tCO2e、盤查覆蓋率 %、減碳目標年份）整理成跨公司對照表。"
-                    preset_search_q = "投融資碳排放量 tCO2e 盤查覆蓋率 % SBTi 2030 2050 淨零目標"
             else:
                 comp_single = selected_companies[0]
                 if b1.button("📋 全面盤點：真正做到了哪些事？", use_container_width=True):
-                    preset_q = f"請根據{comp_single}本次檢索到的報告書原文，重點整理他們「真正已經做到、有具體制度或數據支撐」的減碳與永續作為？並標註頁碼。"
-                    preset_search_q = "永續發展 減碳措施 PCAF 投融資碳排 減碳目標 議合 轉型金融"
+                    preset_q = f"請根據{comp_single}各構面的原文片段，逐一幫我重點整理他們「真正已經做到、有具體制度或數據支撐」的事情是什麼？並標註頁碼。"
                 if b2.button("⚠️ 揭露缺口：哪些還停留在口號？", use_container_width=True):
-                    preset_q = f"請幫我檢視{comp_single}本次檢索到的原文片段中，有哪些部分目前只停留在願景口號、或缺乏具體數據與查證？"
-                    preset_search_q = "淨零目標 減碳願景 第三方確信 有限確信 範疇三 盤查覆蓋率"
+                    preset_q = f"請幫我檢視{comp_single}在這些構面中，有哪些部分目前只停留在願景口號、或缺乏具體數據與查證？"
                 if b3.button("📊 數據萃取：列出所有碳排與覆蓋率數字", use_container_width=True):
-                    preset_q = f"請從{comp_single}本次檢索到的原文片段中，精準萃取出所有與碳排放量（tCO2e）、盤查覆蓋率（%）、減碳目標年份或金額相關的量化數字。"
-                    preset_search_q = "投融資碳排放量 tCO2e 盤查覆蓋率 % 溫室氣體排放 減碳目標 2030 2050"
+                    preset_q = f"請從{comp_single}的原文片段中，精準萃取出所有與碳排放量（tCO2e）、盤查覆蓋率（%）、減碳目標年份或金額相關的量化數字。"
 
             if b4.button("🗑️ 清除對話", use_container_width=True):
                 qa_store[chat_key] = []
@@ -2196,58 +1672,28 @@ with t5:
             for msg in history:
                 with st.chat_message(msg["role"]):
                     st.markdown(msg["content"])
-                    if msg["role"] == "assistant" and msg.get("meta"):
-                        _render_qa_meta_expander(msg["meta"])
 
             placeholder = (
-                f"針對「{target_str}」的永續報告書提問…（例如：哪一家在煤炭撤資或高碳排授信限制最嚴格？）"
+                f"針對「{target_str}」的差異繼續追問…（例如：哪一家在煤炭撤資或高碳排授信限制最嚴格？）"
                 if is_multi_mode else
-                f"針對「{selected_companies[0]}」的永續報告書提問…（例如：玉山金有哪些減碳措施？）"
+                f"針對「{selected_companies[0]}」的永續作為繼續追問…（例如：他們有訂定煤炭撤資時間表嗎？）"
             )
             user_q = st.chat_input(placeholder)
-            display_q = preset_q or user_q
-            search_q = preset_search_q or user_q
+            active_q = preset_q or user_q
 
-            if display_q:
+            if active_q:
+                history.append({"role": "user", "content": active_q})
                 with st.chat_message("user"):
-                    st.markdown(display_q)
+                    st.markdown(active_q)
 
                 with st.chat_message("assistant"):
-                    spinner_lbl = (
-                        f"正在將問題向量化、搜尋 Qdrant 並驗證相似度門檻（{score_threshold:.2f}）…"
-                        if is_vec_mode else
-                        f"正在重新檢索 {target_str} 的報告書全文並驗證相似度門檻（{qa_tfidf_min_sim:.2f}）…"
-                    )
-                    with st.spinner(spinner_lbl):
-                        ans, qa_meta = ask_company_qa(
-                            selected_companies,
-                            qa_year,
-                            sel_dims,
-                            history,
-                            display_q,
-                            endpoint,
-                            token,
-                            model,
-                            LLM_REASONING_EFFORT,
-                            search_query=search_q,
-                            use_vec=is_vec_mode,
-                            qdrant_url=qdrant_url,
-                            qdrant_key=qdrant_key,
-                            qdrant_col=qdrant_col,
-                            vec_top_k=vec_top_k,
-                            score_threshold=score_threshold,
-                            tfidf_top_k=top_k,
-                            tfidf_min_sim=qa_tfidf_min_sim,
-                            embed_model=embed_model_cfg,
-                            embed_api_url=embed_api_url,
-                            embed_api_key=embed_api_key,
-                            embed_api_model=embed_api_model,
+                    with st.spinner(f"正在分析 {target_str} 的報告書原文佐證…"):
+                        ans = ask_company_qa(
+                            selected_companies, qa_year, sel_dims, history[:-1], active_q,
+                            endpoint, token, model, LLM_REASONING_EFFORT,
                         )
                     st.markdown(ans)
-                    _render_qa_meta_expander(qa_meta)
-
-                history.append({"role": "user", "content": display_q, "meta": {"blocked": qa_meta.get("blocked", False), "llm_refused": qa_meta.get("llm_refused", False)}})
-                history.append({"role": "assistant", "content": ans, "meta": qa_meta})
+                history.append({"role": "assistant", "content": ans})
 
 st.divider()
 st.caption("資料來源：各金控公開永續報告書、Qdrant Cloud 向量資料庫、Yahoo Finance (`yfinance`) 與 FinMind。")
