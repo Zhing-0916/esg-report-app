@@ -1,5 +1,6 @@
 import ast
 import hashlib
+import html
 import io
 import json
 import math
@@ -773,6 +774,26 @@ def llm_review(
     return None, last_err or "LLM 呼叫失敗"
 
 
+def _render_user_bubble(text: str):
+    """在對話區右側顯示使用者提問氣泡（自動跳脫 HTML 特殊字元，相容淺色／深色主題）。"""
+    safe_txt = html.escape(str(text)).replace("\n", "<br>")
+    bubble_html = (
+        '<div style="display:flex;justify-content:flex-end;align-items:flex-start;'
+        'gap:10px;margin:10px 0 12px 0;">'
+        '<div style="max-width:75%;padding:10px 14px;'
+        'background:rgba(232,72,85,0.09);border:1px solid rgba(232,72,85,0.22);'
+        'border-radius:14px 4px 14px 14px;color:inherit;'
+        'line-height:1.6;word-break:break-word;text-align:left;">'
+        f"{safe_txt}"
+        "</div>"
+        '<div style="width:32px;height:32px;min-width:32px;border-radius:8px;'
+        'background:#e84855;color:#ffffff;font-size:13px;font-weight:600;'
+        'display:flex;align-items:center;justify-content:center;">你</div>'
+        "</div>"
+    )
+    st.markdown(bubble_html, unsafe_allow_html=True)
+
+
 def build_qa_context(company_names: list, target_dims: list) -> str:
     """組合單家或多家金控的原文佐證上下文；多家對比時自動控管單段字數以防超出 Token 上限。"""
     ev_df = st.session_state.get("evidence", pd.DataFrame())
@@ -823,7 +844,12 @@ def ask_company_qa(
 
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
 
-    # 【調整 1：範圍守門員】不帶舊聊天紀錄，先單獨判斷問題是否屬於這份報告書的範圍
+    # 【調整 1：範圍守門員】補上模式與比較對象名單，移除 context[:6000] 截斷，避免漏看第 2 家公司與誤殺比較題
+    mode_hint = (
+        f"跨行比較模式（比較對象：{target_label}）"
+        if is_multi
+        else f"單家分析模式（對象：{target_label}）"
+    )
     gate_payload = {
         "model": model_name,
         "temperature": 0,
@@ -831,11 +857,12 @@ def ask_company_qa(
             {
                 "role": "system",
                 "content": (
-                    "你是嚴格的提問範圍守門員。請判斷使用者的問題是否是在詢問下方「永續報告書」或所選金控的永續揭露內容。\n"
-                    "- 若問題是一般常識（如國家有幾個州、天氣、歷史）、寫程式（如 Python 繪圖）、數學閒聊等與報告書無關的主題，請回覆 NO。\n"
-                    "- 只有在問題確實與該金控永續報告書內容相關（即使片段最後可能寫未提及），或明顯在追問上一題的報告細節（如「第幾頁？」「再說明詳細一點」），才回覆 YES。\n"
-                    "只准輸出 YES 或 NO，不要任何其他文字。\n\n"
-                    f"報告書檢索資料節錄：\n{context_text[:6000]}"
+                    f"你是提問範圍守門員。目前系統模式為：{mode_hint}。\n"
+                    "請判斷使用者問題是否與「所選金控的永續表現、評分、減碳揭露、報告書比較」相關。\n"
+                    "- 屬於相關（回覆 YES）：詢問誰做得更好、整體表現比較、評分高低、量化指標、"
+                    "減碳目標、查證、缺口，或追問上一題（即使句子沒寫出公司名）。\n"
+                    "- 明確無關（回覆 NO）：一般常識（天氣、地理、歷史）、寫程式、閒聊、新聞八卦等完全無關主題。\n"
+                    "只准輸出 YES 或 NO，不要任何其他文字。"
                 ),
             },
             {"role": "user", "content": user_question},
@@ -858,8 +885,10 @@ def ask_company_qa(
             f"你是臺灣金融業永續報告書比較分析專家。使用者正在橫向對比「{target_label}（{year} 年度）」的永續報告書揭露實績。\n"
             "請嚴格遵守以下原則回答：\n"
             "1. 【絕對忠於原文】：只能根據下方提供的各家『原文片段』與『初評摘要』回答，嚴禁腦補、引用外部知識、或回答任何與報告書無關的問題（如常識、地理、寫程式）。\n"
-            f"2. 【無關或查無資料一律拒答】：若整個問題與下方資料無關，或所有片段都沒有提及相關內容，請**只**輸出這一句話，不可補充任何其他解釋：\n{REFUSAL_MSG}\n"
+            f"2. 【完全無關才整題拒答】：若整個問題屬於完全無關主題（常識、地理、寫程式、閒聊），請**只**輸出這一句話，不可補充任何其他解釋：\n{REFUSAL_MSG}\n"
+            "   若問題與所選金控永續表現或比較相關，但個別片段缺乏特定細節，請根據現有評分與原文回答並標明未提及之處，不可整題拒答。\n"
             "3. 【聚焦實質差異對比】：重點比較這幾家金控「真正做到的具體制度、執行深度、量化數據（tCO2e、覆蓋率 %）、方法學（PCAF、SBTi）與第三方查證」有何不同；明確指出誰已有具體落實、誰僅停留在政策宣示或缺乏證據。\n"
+            "   若使用者問「誰做得更好／表現較佳／哪家比較好」，請務必根據上方各構面『評分』、『初評摘要』與『原文片段』進行客觀比較（逐項列出領先項目與分數差距），不可因為原文沒寫「誰更好」就拒答。\n"
             "4. 【強制公司與頁碼雙重溯源】：每一項事實後方，務必同時標註公司與頁碼，例如（玉山金，PDF 第 42 頁）。若僅個別公司缺少某項細節，寫明「該公司檢索片段未提及」。\n"
             "5. 建議先用「Markdown 比較表」呈現核心差異，再用條列式補充關鍵細節。\n\n"
         )
@@ -869,7 +898,8 @@ def ask_company_qa(
             f"你是臺灣金融業永續報告書深度分析助理。使用者正在查詢「{comp}（{year} 年度）」的永續報告書揭露實績。\n"
             "請嚴格遵守以下原則回答：\n"
             "1. 【絕對忠於原文】：只能根據下方提供的『原文片段』與『初評摘要』回答，嚴禁腦補、引用外部知識、或回答任何與報告書無關的問題（如常識、地理、寫程式）。\n"
-            f"2. 【無關或查無資料一律拒答】：若整個問題與下方資料無關，或提供的片段中完全沒有使用者問到的資訊，請**只**輸出這一句話，不可補充任何其他解釋：\n{REFUSAL_MSG}\n"
+            f"2. 【完全無關才整題拒答】：若整個問題屬於完全無關主題（常識、地理、寫程式、閒聊），請**只**輸出這一句話，不可補充任何其他解釋：\n{REFUSAL_MSG}\n"
+            "   若問題與報告書相關，但片段未提及某項細節，請誠實說明「目前檢索片段未提及此細節」，不可整題拒答；若使用者問「誰做得更好」，請提醒切換至「多家跨行對比」模式並先整理目前這家的表現重點。\n"
             "3. 【區分實績與空話】：重點提煉該金控「真正做到的具體行動、已建立的制度、量化數據（如 tCO2e、覆蓋率 %）、採用的方法學（如 PCAF、SBTi）或第三方查證」。若原文僅有未來願景或原則性宣示，請明確指出「目前僅有政策方向，尚未見具體量化成果」。\n"
             "4. 【強制頁碼溯源】：每項具體作為後方，請務必標註出處頁碼，例如（PDF 第 42 頁）。\n"
             "5. 請使用條列式重點與粗體字清楚排版，方便閱讀。\n\n"
@@ -878,14 +908,39 @@ def ask_company_qa(
     sys_prompt = role_instruction + f"以下是各構面檢索資料：\n{context_text}"
 
     messages = [{"role": "system", "content": sys_prompt}]
-    for m in chat_history[-6:]:
+    # 【調整 3：過濾歷史拒答與錯誤訊息（成對剔除提問＋回覆）】，避免連續拒答慣性或錯誤訊息污染
+    clean_hist = []
+    recent_hist = chat_history[-10:]
+    idx = 0
+    while idx < len(recent_hist):
+        m = recent_hist[idx]
+        if (
+            m.get("role") == "user"
+            and idx + 1 < len(recent_hist)
+            and recent_hist[idx + 1].get("role") == "assistant"
+        ):
+            a_txt = recent_hist[idx + 1].get("content", "")
+            if REFUSAL_MSG in a_txt or a_txt.startswith("⚠️"):
+                idx += 2
+                continue
+            clean_hist.append(m)
+            clean_hist.append(recent_hist[idx + 1])
+            idx += 2
+        else:
+            txt = m.get("content", "")
+            if not (REFUSAL_MSG in txt or txt.startswith("⚠️")):
+                clean_hist.append(m)
+            idx += 1
+    for m in clean_hist[-6:]:
         messages.append({"role": m["role"], "content": m["content"]})
 
-    # 【調整 2：尾端強制提醒】只在送給 AI 的訊息加提醒，畫面仍顯示原本問題
+    # 【調整 2：尾端強制檢查】限縮在「完全無關」時才整句拒答，缺細節改用部分說明
     guarded_user_q = (
         f"使用者問題：{user_question}\n\n"
-        "【作答前強制檢查】只能根據系統資料中的報告書片段回答；"
-        f"若此問題無關報告書（例如常識、新聞、寫程式）或片段未提及，請**只**回覆：\n{REFUSAL_MSG}"
+        "【作答前檢查】\n"
+        f"- 若問題屬於完全無關的主題（常識、寫程式、閒聊等），請**只**回覆：{REFUSAL_MSG}\n"
+        "- 若問題與所選金控永續表現或比較相關，即使片段只涵蓋部分面向，"
+        "也請根據現有評分與原文回答，並誠實標註哪些細節未提及；不可整題拒答。"
     )
     messages.append({"role": "user", "content": guarded_user_q})
 
@@ -903,8 +958,8 @@ def ask_company_qa(
 
         ans = r.json()["choices"][0]["message"]["content"].strip()
 
-        # 【調整 3：防多嘴截斷】若回答內包含拒答句，只保留拒答句本身
-        if REFUSAL_MSG in ans:
+        # 【調整 4：防誤砍截斷】僅在回答幾乎全是拒答句（或以拒答句開頭）時才收斂為純拒答句，避免砍掉整段比較分析
+        if ans.startswith(REFUSAL_MSG) or (REFUSAL_MSG in ans and len(ans) < len(REFUSAL_MSG) + 40):
             return REFUSAL_MSG
         return ans
     except Exception as e:
@@ -1716,9 +1771,20 @@ with t5:
                 qa_store[chat_key] = []
                 st.rerun()
 
-            for msg in history:
-                with st.chat_message(msg["role"]):
-                    st.markdown(msg["content"])
+            # 【排版】先建立對話容器，再將輸入框放在容器下方 → 輸入框永遠固定在最底部
+            # 若對話較長、想固定成可捲動的聊天視窗，可改為：st.container(height=520)
+            chat_box = st.container()
+
+            # 先渲染既有對話紀錄（提問靠右氣泡、回覆靠左原生區塊）
+            with chat_box:
+                for msg in history:
+                    if msg["role"] == "user":
+                        _render_user_bubble(msg["content"])
+                    else:
+                        col_ai, _ = st.columns([0.88, 0.12])
+                        with col_ai:
+                            with st.chat_message("assistant"):
+                                st.markdown(msg["content"])
 
             placeholder = (
                 f"針對「{target_str}」的差異繼續追問…（例如：哪一家在煤炭撤資或高碳排授信限制最嚴格？）"
@@ -1728,18 +1794,20 @@ with t5:
             user_q = st.chat_input(placeholder)
             active_q = preset_q or user_q
 
+            # 新送出的提問與回覆都塞回 chat_box 裡，不會再跑到輸入框下方
             if active_q:
+                with chat_box:
+                    _render_user_bubble(active_q)
+                    col_ai, _ = st.columns([0.88, 0.12])
+                    with col_ai:
+                        with st.chat_message("assistant"):
+                            with st.spinner(f"正在分析 {target_str} 的報告書原文佐證…"):
+                                ans = ask_company_qa(
+                                    selected_companies, qa_year, sel_dims, history, active_q,
+                                    endpoint, token, model, LLM_REASONING_EFFORT,
+                                )
+                            st.markdown(ans)
                 history.append({"role": "user", "content": active_q})
-                with st.chat_message("user"):
-                    st.markdown(active_q)
-
-                with st.chat_message("assistant"):
-                    with st.spinner(f"正在分析 {target_str} 的報告書原文佐證…"):
-                        ans = ask_company_qa(
-                            selected_companies, qa_year, sel_dims, history[:-1], active_q,
-                            endpoint, token, model, LLM_REASONING_EFFORT,
-                        )
-                    st.markdown(ans)
                 history.append({"role": "assistant", "content": ans})
 
 st.divider()
